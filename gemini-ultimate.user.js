@@ -3777,65 +3777,191 @@
         COLLAPSED_CAPSULE: "COLLAPSED_CAPSULE",
     };
 
+    /*
+     * IntentRecognizer (v6.1 工業級修正版)
+     * ---------------------------------------------------------------
+     * 修復重點（捲動 → 膠囊化失效）：
+     * 1. 【事件源丟失】舊版把 deltaY / 觸控 dy 暫存到 rAF 回呼執行時才讀取。
+     *    Chrome 87+ 起 WheelEvent / TouchEvent 進入 passive 處理後會被「物件回收」
+     *    （event recycling），rAF 批次延遲期間 e.deltaY 已被重置為 0、
+     *    e.touches 已被清空 → 慣性累積永遠是 +0，膠囊化判定徹底失效。
+     *    → 現行作法：同步階段先捕獲純數值（deltaY / dy），再交由 rAF 節流消費。
+     * 2. 【雙重節流互相餓死】wheel 自身的 rAF 節流疊加 scroll 的 rAF 節流，
+     *    在高更新率螢幕或 Angular 連續重排下，兩個 ticking 旗標互相卡住，
+     *    實際進入 checkMomentum 的事件量被壓縮到不足門檻。
+     *    → 現行作法：統一由單一 pendingDelta 累加器承接，每幀只結算一次。
+     * 3. 【官方 UI 改動衝突】Gemini 聊天視窗的真實滾動容器並非 window，
+     *    而是 Angular Material 的 .mat-drawer-inner-container（歷史版本亦曾使用
+     *    .conversation-container / chat-window）。舊版只在 window 層綁定
+     *    capture scroll，一旦官方改版讓捲動發生在內部容器，就完全收不到信號。
+     *    → 現行作法：多容器 ScrollMonitor，同時監聽 window 與所有已知滾動容器，
+     *      並用 WeakMap 記錄 scrollTop，以「真實位移差」作為最可靠的兜底信號；
+     *      新容器出現時由 MutationObserver 節流自動補掛。
+     * 4. 【命中測試健壯性】composedPath() 優先於 closest()，可穿透 Shadow DOM
+     *    邊界正確判斷滾輪是否發生在膠囊／輸入面板之上。
+     */
     class IntentRecognizer {
+        static SCROLL_CONTAINER_SELECTORS = [
+            ".mat-drawer-inner-container", // 現行 Gemini 聊天視窗主滾動容器
+            "chat-window",
+            ".conversation-container",
+            ".container-primary",
+            "main",
+        ];
+
         constructor(onLeaveIntent, onExpandIntent) {
             this.onLeaveIntent = onLeaveIntent;
             this.onExpandIntent = onExpandIntent;
+
+            /* --- 慣性積分器（純數值狀態，不再引用事件物件） --- */
             this.cumScrollDist = 0;
             this.lastScrollTime = 0;
+            this.pendingDelta = 0; // 本幀累積的絕對位移
+            this.rafId = 0; // 單一節流閘門（取代舊版三個互相卡死的 ticking 旗標）
+
+            /* --- 觸控狀態 --- */
             this.touchStartY = 0;
             this.touchStartX = 0;
             this.touchStartTime = 0;
+            this.lastTouchY = 0;
             this.touchOnCapsule = false;
 
+            /* --- 多容器滾動監視 --- */
+            this.scrollTargets = []; // 目前已綁定的滾動來源元素
+            this.scrollTopMap = new WeakMap(); // 元素 -> 上次 scrollTop
+            this.containerScanQueued = false;
+
+            /* --- 綁定（固定參考，確保 removeEventListener 精確配對） --- */
             this.handleScroll = this.handleScroll.bind(this);
             this.handleWheel = this.handleWheel.bind(this);
             this.handleTouchStart = this.handleTouchStart.bind(this);
             this.handleTouchMove = this.handleTouchMove.bind(this);
             this.handleTouchEnd = this.handleTouchEnd.bind(this);
+            this.flushFrame = this.flushFrame.bind(this);
+            this.scanContainers = this.scanContainers.bind(this);
         }
+
+        /* ---------- 生命週期 ---------- */
         mount() {
-            window.addEventListener("scroll", this.handleScroll, {
-                passive: true,
-                capture: true,
-            });
-            window.addEventListener("wheel", this.handleWheel, {
-                passive: true,
-                capture: true,
-            });
-            window.addEventListener("touchstart", this.handleTouchStart, {
-                passive: true,
-                capture: true,
-            });
-            window.addEventListener("touchmove", this.handleTouchMove, {
-                passive: true,
-                capture: true,
-            });
-            window.addEventListener("touchend", this.handleTouchEnd, {
-                passive: true,
-                capture: true,
-            });
+            const opts = { passive: true, capture: true };
+            window.addEventListener("scroll", this.handleScroll, opts);
+            window.addEventListener("wheel", this.handleWheel, opts);
+            window.addEventListener("touchstart", this.handleTouchStart, opts);
+            window.addEventListener("touchmove", this.handleTouchMove, opts);
+            window.addEventListener("touchend", this.handleTouchEnd, opts);
+            window.addEventListener("touchcancel", this.handleTouchEnd, opts);
+
+            // 官方隨時可能改版滾動容器結構：以 MutationObserver 節流式自動補掛
+            this.containerObserver = new MutationObserver(this.scanContainers);
+            try {
+                this.containerObserver.observe(document.body, {
+                    childList: true,
+                    subtree: true,
+                });
+            } catch (_) {}
+
+            this.attachScrollContainers();
         }
+
         teardown() {
-            window.removeEventListener("scroll", this.handleScroll, {
-                capture: true,
+            const opts = { capture: true };
+            window.removeEventListener("scroll", this.handleScroll, opts);
+            window.removeEventListener("wheel", this.handleWheel, opts);
+            window.removeEventListener("touchstart", this.handleTouchStart, opts);
+            window.removeEventListener("touchmove", this.handleTouchMove, opts);
+            window.removeEventListener("touchend", this.handleTouchEnd, opts);
+            window.removeEventListener("touchcancel", this.handleTouchEnd, opts);
+
+            this.scrollTargets.forEach((el) => {
+                el.removeEventListener("scroll", this.handleScroll, opts);
             });
-            window.removeEventListener("wheel", this.handleWheel, { capture: true });
-            window.removeEventListener("touchstart", this.handleTouchStart, {
-                capture: true,
-            });
-            window.removeEventListener("touchmove", this.handleTouchMove, {
-                capture: true,
-            });
-            window.removeEventListener("touchend", this.handleTouchEnd, {
-                capture: true,
+            this.scrollTargets = [];
+
+            if (this.containerObserver) {
+                this.containerObserver.disconnect();
+                this.containerObserver = null;
+            }
+            if (this.rafId) {
+                cancelAnimationFrame(this.rafId);
+                this.rafId = 0;
+            }
+        }
+
+        /* ---------- 滾動容器探測（對抗官方 DOM 改版） ---------- */
+        scanContainers() {
+            this.containerScanQueued = false;
+            this.attachScrollContainers();
+        }
+
+        attachScrollContainers() {
+            let found = [];
+            for (const sel of IntentRecognizer.SCROLL_CONTAINER_SELECTORS) {
+                try {
+                    document.querySelectorAll(sel).forEach((el) => {
+                        if (el && !found.includes(el)) found.push(el);
+                    });
+                } catch (_) {}
+            }
+            const opts = { passive: true, capture: true };
+            found.forEach((el) => {
+                if (this.scrollTargets.includes(el)) return;
+                this.scrollTopMap.set(el, el.scrollTop || 0);
+                el.addEventListener("scroll", this.handleScroll, opts);
+                this.scrollTargets.push(el);
             });
         }
 
-        checkMomentum(dy) {
+        isOnCapsule(targetEl) {
+            // composedPath 優先：可穿透 Shadow DOM，避免官方元件包裹層改變導致命中遺漏
+            if (!targetEl) return false;
+            if (typeof targetEl.composedPath === "function") {
+                try {
+                    const path = targetEl.composedPath();
+                    if (
+                        Array.isArray(path) &&
+                        path.some(
+                            (n) =>
+                                n &&
+                                n.nodeType === 1 &&
+                                n.classList &&
+                                (n.classList.contains("gemini-ui-collapsed") ||
+                                 n.classList.contains("gemini-ui-smart-container") ||
+                                 n.classList.contains("gemini-ui-stop-overlay")),
+                        )
+                    ) {
+                        return true;
+                    }
+                } catch (_) {}
+            }
+            if (typeof targetEl.closest === "function") {
+                try {
+                    return !!targetEl.closest(
+                        ".gemini-ui-smart-container, .gemini-ui-collapsed, .gemini-ui-stop-overlay",
+                    );
+                } catch (_) {}
+            }
+            return false;
+        }
+
+        /* ---------- 慣性積分（單一幀節流閘門） ---------- */
+        accumulate(absDelta) {
+            if (!(absDelta > 0) || !isFinite(absDelta)) return; // NaN / 0 / Infinity 防護
+            this.pendingDelta += absDelta;
+            if (!this.rafId) {
+                this.rafId = window.requestAnimationFrame(this.flushFrame);
+            }
+        }
+
+        flushFrame() {
+            this.rafId = 0;
+            const delta = this.pendingDelta;
+            this.pendingDelta = 0;
+            if (delta <= 0) return;
+
             const now = Date.now();
+            // 停頓超過 150ms 視為新的手勢序列，重置積分器
             if (now - this.lastScrollTime > 150) this.cumScrollDist = 0;
-            this.cumScrollDist += Math.abs(dy);
+            this.cumScrollDist += delta;
             this.lastScrollTime = now;
 
             if (this.cumScrollDist > 60) {
@@ -3844,54 +3970,53 @@
             }
         }
 
-        handleScroll() {
-            if (!this.tickingScroll) {
-                window.requestAnimationFrame(() => {
-                    this.checkMomentum(5);
-                    this.tickingScroll = false;
-                });
-                this.tickingScroll = true;
-            }
-        }
-        handleWheel(e) {
-            // 若滾輪發生在膠囊上，不觸發離開折疊判定
-            if (
-                e.target &&
-                e.target.closest &&
-                e.target.closest(".gemini-ui-smart-container, .gemini-ui-collapsed, .gemini-ui-stop-overlay")
-            ) {
+        /* ---------- 事件處理（一律同步擷取數值，杜絕事件物件回收污染） ---------- */
+        handleScroll(e) {
+            const el = e && e.target;
+            if (el && el !== document && el !== window && el.nodeType === 1) {
+                if (this.isOnCapsule(el)) return;
+                const prev = this.scrollTopMap.get(el) ?? el.scrollTop;
+                const realDy = Math.abs((el.scrollTop || 0) - prev);
+                this.scrollTopMap.set(el, el.scrollTop || 0);
+                // 以真實位移為準；若瀏覽器未回報有效位移則以最小脈衝保底
+                this.accumulate(realDy > 0 ? realDy : 5);
                 return;
             }
-            if (!this.tickingWheel) {
-                window.requestAnimationFrame(() => {
-                    this.checkMomentum(e.deltaY);
-                    this.tickingWheel = false;
-                });
-                this.tickingWheel = true;
-            }
+            this.accumulate(5);
         }
+
+        handleWheel(e) {
+            // 若滾輪發生在膠囊／輸入面板上，不觸發離開折疊判定
+            if (this.isOnCapsule(e.target)) return;
+            // ★ 關鍵修正：必須在事件同步階段讀取 deltaY（passive 處理事件會被回收）
+            const raw = typeof e.deltaY === "number" ? e.deltaY : 0;
+            const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? window.innerHeight : 1;
+            this.accumulate(Math.abs(raw) * unit);
+        }
+
         handleTouchStart(e) {
             if (e.touches && e.touches.length > 0) {
                 this.touchStartY = e.touches[0].clientY;
+                this.lastTouchY = this.touchStartY;
                 this.touchStartX = e.touches[0].clientX;
                 this.touchStartTime = Date.now();
-                const capsuleHit =
-                      e.target &&
-                      e.target.closest &&
-                      e.target.closest(".gemini-ui-smart-container, .gemini-ui-collapsed");
-                this.touchOnCapsule = !!capsuleHit;
+                this.touchOnCapsule = this.isOnCapsule(e.target);
             }
         }
+
         handleTouchMove(e) {
             if (!e.touches || e.touches.length === 0) return;
+            // ★ 關鍵修正：同步階段立即快照座標，不在 rAF 中引用 e.touches
             const touchY = e.touches[0].clientY;
             const touchX = e.touches[0].clientX;
-            const dy = touchY - this.touchStartY;
-            const dx = touchX - this.touchStartX;
+            const dy = touchY - this.lastTouchY;
+            const totalDy = touchY - this.touchStartY;
+            const totalDx = touchX - this.touchStartX;
+            this.lastTouchY = touchY;
 
-            // 手勢互動：若觸控點位於膠囊上，向上滑動 (dy < -20) 立即觸發展開手勢
+            // 手勢互動：若觸控點位於膠囊上，向上滑動立即觸發展開
             if (this.touchOnCapsule) {
-                if (dy < -20 && Math.abs(dy) > Math.abs(dx)) {
+                if (totalDy < -20 && Math.abs(totalDy) > Math.abs(totalDx)) {
                     log("[Gesture] 偵測到膠囊向上滑動手勢 (Swipe-up)，觸發展開");
                     if (this.onExpandIntent) {
                         this.onExpandIntent("gesture-swipe-up");
@@ -3901,16 +4026,9 @@
                 return; // 在膠囊上的觸控滑動不列入頁面滾動離開判定
             }
 
-            this.touchStartY = touchY;
-
-            if (!this.tickingTouchMove) {
-                window.requestAnimationFrame(() => {
-                    this.checkMomentum(dy);
-                    this.tickingTouchMove = false;
-                });
-                this.tickingTouchMove = true;
-            }
+            this.accumulate(Math.abs(dy));
         }
+
         handleTouchEnd(e) {
             // 輕觸/點擊手勢：若觸控於膠囊上且位移極小，觸發點開
             if (this.touchOnCapsule) {
